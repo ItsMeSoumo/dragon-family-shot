@@ -1,0 +1,6 @@
+frames*/
+scene*.blend
+*.mp4
+blender/
+__pycache__/
+scene*.blend1

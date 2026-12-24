@@ -1,0 +1,175 @@
+name: Render dragon shot
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "proof (frames 110 & 222 benchmark) or full (all 240 frames + MP4)"
+        type: choice
+        options: ["proof", "full"]
+        default: "proof"
+      samples:
+        description: "Samples (quality). 64 is good on CPU, 128 higher, 256 best"
+        type: string
+        default: "64"
+      percent:
+        description: "Size in percent of 2048x858"
+        type: string
+        default: "100"
+permissions:
+  contents: read
+env:
+  BLENDER: "5.2.6"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner specs
+        run: |
+          echo "=== SPECS ==="
+          nproc
+          free -h
+          df -h
+      - uses: actions/cache@v4
+        id: blcache
+        with:
+          path: blender
+          key: blender-${{ env.BLENDER }}-linux-x64
+      - uses: ./.github/actions/blender
+        if: steps.blcache.outputs.cache-hit != 'true'
+      - name: Build packed scene.blend
+        run: |
+          mkdir -p build_logs
+          if command -v /usr/bin/time >/dev/null 2>&1; then
+            /usr/bin/time -v ./blender/blender -b --factory-startup --python-exit-code 1 -P src/shot.py -- build --pack 2>&1 | tee build_logs/build.log
+          else
+            ./blender/blender -b --factory-startup --python-exit-code 1 -P src/shot.py -- build --pack 2>&1 | tee build_logs/build.log
+          fi
+          ls -lh scene.blend
+          df -h
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scene
+          path: scene.blend
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build_logs/build.log
+          retention-days: 7
+
+  proof:
+    if: github.event.inputs.mode == 'proof'
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        frame: [110, 222]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner specs
+        run: |
+          nproc
+          free -h
+          df -h
+      - uses: actions/cache@v4
+        id: blcache
+        with:
+          path: blender
+          key: blender-${{ env.BLENDER }}-linux-x64
+      - uses: ./.github/actions/blender
+        if: steps.blcache.outputs.cache-hit != 'true'
+      - uses: actions/download-artifact@v4
+        with:
+          name: scene
+      - name: Render proof frame ${{ matrix.frame }}
+        timeout-minutes: 90
+        run: |
+          mkdir -p proof_out
+          F=${{ matrix.frame }}
+          if command -v /usr/bin/time >/dev/null 2>&1; then
+            /usr/bin/time -v ./blender/blender -b scene.blend --python-exit-code 1 -P src/render.py -- --out proof_out --start $F --end $F --samples ${{ github.event.inputs.samples || '64' }} --percent ${{ github.event.inputs.percent || '100' }} --device CPU 2>&1 | tee "proof_out/log_${F}.txt"
+          else
+            ./blender/blender -b scene.blend --python-exit-code 1 -P src/render.py -- --out proof_out --start $F --end $F --samples ${{ github.event.inputs.samples || '64' }} --percent ${{ github.event.inputs.percent || '100' }} --device CPU 2>&1 | tee "proof_out/log_${F}.txt"
+          fi
+          ls -lh proof_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "proof-${{ matrix.frame }}"
+          path: proof_out/*
+          compression-level: 0
+          retention-days: 7
+
+  render:
+    if: github.event.inputs.mode == 'full'
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        part: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner specs
+        run: |
+          nproc
+          free -h
+          df -h
+      - uses: actions/cache@v4
+        id: blcache
+        with:
+          path: blender
+          key: blender-${{ env.BLENDER }}-linux-x64
+      - uses: ./.github/actions/blender
+        if: steps.blcache.outputs.cache-hit != 'true'
+      - uses: actions/download-artifact@v4
+        with:
+          name: scene
+      - uses: actions/download-artifact@v4   # re-run failed jobs: keeps frames that were already finished
+        continue-on-error: true
+        with:
+          name: "frames-${{ matrix.part }}"
+          path: frames
+      - timeout-minutes: 335
+        run: |
+          mkdir -p frames
+          START=$(( ${{ matrix.part }} + 1 ))
+          echo "Part ${{ matrix.part }} balanced frames: start=${START} end=240 step=40" | tee -a "frames/log_${{ matrix.part }}.txt"
+          ./blender/blender -b scene.blend --python-exit-code 1 -P src/render.py -- --out frames --start $START --end 240 --step 40 --samples ${{ github.event.inputs.samples || '64' }} --percent ${{ github.event.inputs.percent || '100' }} --device CPU 2>&1 | tee -a "frames/log_${{ matrix.part }}.txt"
+          ls -lh frames
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "frames-${{ matrix.part }}"
+          path: frames/*
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+
+  video:
+    if: github.event.inputs.mode == 'full'
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "frames-*"
+          path: frames
+          merge-multiple: true
+      - name: Verify frame count and encode graded MP4
+        run: |
+          ls -1 frames/frame_*.png | wc -l
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          python3 src/make_video.py frames dragon_shot.mp4
+          ls -lh dragon_shot.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dragon_shot
+          path: dragon_shot.mp4
+          retention-days: 14
